@@ -1594,3 +1594,86 @@ test("uses the heading on the same line for an embed in Live Preview", () => {
 
   processor.destroy();
 });
+
+test("Live Preview batches sibling embeds before the next frame without observing its own shifts", async (t) => {
+  setDocument('<div class="cm-content"><div class="cm-line HyperMD-header-1">fruits</div></div>');
+  const root = document.querySelector(".cm-content");
+  const processor = makeProcessor();
+  t.after(() => processor.destroy());
+  const refresh = t.mock.method(processor, "refresh");
+
+  for (const fruit of ["apple", "orange"]) {
+    root.insertAdjacentHTML("beforeend", `
+      <div class="markdown-embed">
+        <div class="markdown-embed-content"><h1>${fruit}</h1></div>
+      </div>
+    `);
+    processor.schedule(root);
+  }
+
+  assert.equal(refresh.mock.callCount(), 0);
+  await Promise.resolve();
+  assert.deepEqual(headingLevels(root), [
+    { level: 2, text: "apple" },
+    { level: 2, text: "orange" },
+  ]);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(refresh.mock.callCount(), 1);
+});
+
+test("staged embed containers keep one filename heading and preserve nested titles", async (t) => {
+  setDocument('<div class="markdown-preview-view"><div class="markdown-embed" src="apple.md"></div></div>');
+  const root = document.querySelector(".markdown-preview-view");
+  const app = makeCachedApp(root, { embeds: [cacheEmbed("apple.md", 0)] }, {
+    "apple.md": { embeds: [cacheEmbed("pear.md", 0)] },
+    "pear.md": {},
+    "orange.md": {},
+  });
+  const processor = makeProcessor(app, { ...settings, filenameAsHeading: true });
+  t.after(() => processor.destroy());
+  processor.schedule(root, undefined, true);
+  await Promise.resolve();
+  assert.deepEqual(headingLevels(root), [{ level: 1, text: "apple" }]);
+
+  const embed = root.querySelector(".markdown-embed");
+  let body = embed;
+  for (const name of ["markdown-embed-content", "markdown-preview-view", "markdown-preview-sizer"]) {
+    const next = document.createElement("div");
+    next.className = name;
+    body.appendChild(next);
+    body = next;
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(headingLevels(root), [{ level: 1, text: "apple" }]);
+    assert.equal(body.firstElementChild?.textContent, "apple");
+  }
+
+  body.insertAdjacentHTML("beforeend", '<div class="markdown-embed" src="pear.md"></div>');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(headingLevels(root), [
+    { level: 1, text: "apple" },
+    { level: 2, text: "pear" },
+  ]);
+  body.querySelector(".markdown-embed").setAttribute("src", "orange.md");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(headingLevels(root), [
+    { level: 1, text: "apple" },
+    { level: 2, text: "orange" },
+  ]);
+});
+
+test("immediate processing and destroy cancel pending microtasks", async (t) => {
+  setDocument('<div class="markdown-preview-view"></div>');
+  const root = document.querySelector(".markdown-preview-view");
+  const processor = makeProcessor();
+  const refresh = t.mock.method(processor, "refresh");
+  processor.schedule(root);
+  processor.schedule(root, undefined, true);
+  assert.equal(refresh.mock.callCount(), 1);
+  await Promise.resolve();
+  assert.equal(refresh.mock.callCount(), 1);
+
+  processor.schedule(root);
+  processor.destroy();
+  await Promise.resolve();
+  assert.equal(refresh.mock.callCount(), 1);
+});

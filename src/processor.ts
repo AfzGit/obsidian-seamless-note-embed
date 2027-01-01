@@ -207,7 +207,7 @@ function directEmbedContent(embed: HTMLElement): HTMLElement | null {
  */
 export class EmbedHeadingProcessor {
   private readonly observers = new Map<HTMLElement, MutationObserver>();
-  private readonly frames = new Map<HTMLElement, number>();
+  private readonly pending = new Map<HTMLElement, () => void>();
   /**
    * Source path for roots that are not inside a workspace leaf. Better Export
    * PDF renders a detached print root, so `findMarkdownView()` cannot find its
@@ -237,31 +237,39 @@ export class EmbedHeadingProcessor {
 
     this.ensureObserver(root);
 
-    // Exporters such as Better Export PDF read the rendered headings
-    // synchronously after post-processing, so a print root cannot wait for the
-    // next animation frame.
+    // Exporters read the headings synchronously after post-processing.
     if (immediate) {
-      try {
-        this.refresh(root);
-      } catch (error) {
-        console.error("Seamless Note Embed: failed to update a note", error);
-      }
+      this.pending.delete(root);
+      this.flush(root);
       return;
     }
 
-    if (this.frames.has(root)) {
+    if (this.pending.has(root)) {
       return;
     }
 
-    const frame = window.requestAnimationFrame(() => {
-      this.frames.delete(root);
-      try {
-        this.refresh(root);
-      } catch (error) {
-        console.error("Seamless Note Embed: failed to update a note", error);
+    // CodeMirror can mount widgets during an animation frame. Let the DOM
+    // update finish before reading posAtDOM without waiting another frame.
+    const run = (): void => {
+      if (this.pending.get(root) !== run) {
+        return;
       }
-    });
-    this.frames.set(root, frame);
+      this.pending.delete(root);
+      this.flush(root);
+    };
+    this.pending.set(root, run);
+    queueMicrotask(run);
+  }
+
+  private flush(root: HTMLElement): void {
+    try {
+      this.refresh(root);
+      // The full synchronous walk covers queued changes and generates its
+      // own childList records when inserting or replacing headings.
+      this.observers.get(root)?.takeRecords();
+    } catch (error) {
+      console.error("Seamless Note Embed: failed to update a note", error);
+    }
   }
 
   refresh(root: HTMLElement, sourcePath?: string): void {
@@ -377,10 +385,7 @@ export class EmbedHeadingProcessor {
   destroy(): void {
     this.destroyed = true;
 
-    for (const frame of this.frames.values()) {
-      window.cancelAnimationFrame(frame);
-    }
-    this.frames.clear();
+    this.pending.clear();
     this.sourcePaths.clear();
 
     for (const observer of this.observers.values()) {
@@ -620,6 +625,7 @@ export class EmbedHeadingProcessor {
     };
 
     this.syncFilenameHeading(
+      embed,
       content,
       filenameAsHeading && sourcePath ? noteDisplayName(sourcePath) : null,
       headingParentLevel,
@@ -632,16 +638,28 @@ export class EmbedHeadingProcessor {
 
   /**
    * Create, update, or remove the synthetic heading that represents the
-   * embedded note's filename. Only direct children of the embed body are
-   * considered, so a nested embed keeps its own filename heading.
+   * embedded note's filename without touching titles in nested embeds.
    */
   private syncFilenameHeading(
+    embed: HTMLElement,
     content: HTMLElement,
     filename: string | null,
     level: number,
     context: HeadingScopeContext,
   ): void {
     const body = this.findEmbedBody(content);
+    // Obsidian may attach the content, preview and sizer in separate
+    // updates. Remove provisional titles only along this embed's own path.
+    let node = body;
+    while (node !== embed && node.parentElement) {
+      node = node.parentElement;
+      for (const child of Array.from(node.children)) {
+        if (child.hasAttribute(FILENAME_HEADING_ATTRIBUTE)) {
+          child.remove();
+        }
+      }
+    }
+
     const existing = Array.from(body.children).filter(
       (child): child is HTMLElement =>
         isElement(child) && child.hasAttribute(FILENAME_HEADING_ATTRIBUTE),
@@ -1001,6 +1019,10 @@ export class EmbedHeadingProcessor {
   }
 
   private processLivePreview(root: HTMLElement): void {
+    if (!root.querySelector(EMBED_SELECTOR)) {
+      return;
+    }
+
     const embedInfo = this.getLivePreviewEmbedInfo(root);
     const view = this.findMarkdownView(root);
     const rootPath = view?.file?.path ?? null;
@@ -1308,11 +1330,14 @@ export class EmbedHeadingProcessor {
       }
     });
 
-    observer.observe(root, { childList: true, subtree: true });
+    observer.observe(root, { childList: true, subtree: true, attributeFilter: ["src"] });
     this.observers.set(root, observer);
   }
 
   private isRelevantMutation(record: MutationRecord): boolean {
+    if (record.type === "attributes") {
+      return isElement(record.target) && isMarkdownEmbed(record.target);
+    }
     if (record.type !== "childList") {
       return false;
     }
@@ -1323,6 +1348,8 @@ export class EmbedHeadingProcessor {
       }
 
       if (
+        (node.matches(".markdown-preview-sizer, .markdown-preview-view, .markdown-rendered") &&
+          node.closest(EMBED_CONTENT_SELECTOR)) ||
         node.matches(HEADING_SELECTOR) ||
         node.matches(EMBED_SELECTOR) ||
         node.matches(EMBED_CONTENT_SELECTOR)
@@ -1358,31 +1385,15 @@ export class EmbedHeadingProcessor {
       this.observers.delete(root);
     }
 
-    const frame = this.frames.get(root);
-    if (frame !== undefined) {
-      window.cancelAnimationFrame(frame);
-      this.frames.delete(root);
-    }
-
+    this.pending.delete(root);
     this.sourcePaths.delete(root);
   }
 
   private pruneDisconnectedRoots(): void {
-    for (const [root, observer] of Array.from(this.observers.entries())) {
-      if (root.isConnected) {
-        continue;
+    for (const root of this.observers.keys()) {
+      if (!root.isConnected) {
+        this.disconnectRoot(root);
       }
-
-      observer.disconnect();
-      this.observers.delete(root);
-
-      const frame = this.frames.get(root);
-      if (frame !== undefined) {
-        window.cancelAnimationFrame(frame);
-        this.frames.delete(root);
-      }
-
-      this.sourcePaths.delete(root);
     }
   }
 }
