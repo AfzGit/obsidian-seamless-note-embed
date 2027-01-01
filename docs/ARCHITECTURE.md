@@ -121,6 +121,10 @@ The synthetic heading uses the reserved outline target line `FILENAME_HEADING_TA
 
 ### Mutation handling
 
+In Live Preview, the Markdown post-processor and observer group changes by outer embed. A full pass indexes the parent headings and embed positions by source line. Subsequent renders can reuse this index while the file path and immutable CodeMirror document stay the same. A change inside a nested note refreshes its outer embed so heading levels and outline keys remain consistent.
+
+When the observer receives a targeted update with no pending batch, it processes it directly. A changed document, a missing position, a removal outside an embed or a workspace refresh triggers a full pass. Reading View and print roots always use full passes.
+
 Each active root observes subtree child changes and embed `src` changes. A microtask batches updates after CodeMirror finishes the current DOM changes, including widgets mounted during an animation frame. The processor drains pending observer records after a successful synchronous walk so its own heading replacements do not trigger another pass. As preview containers appear, provisional filename headings are removed from the ancestors of the final body within the same embed.
 
 `restoreWithin()` restores tracked headings and removes shift/outline attributes. `restoreAll()` runs on disable, unload, and manual refresh.

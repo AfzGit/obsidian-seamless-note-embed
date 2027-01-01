@@ -89,6 +89,13 @@ interface HeadingScopeContext {
   embedLines?: Map<HTMLElement, number>;
 }
 
+interface SourceIndex {
+  doc: CodeMirrorViewLike["state"]["doc"];
+  path: string;
+  headings: HeadingAtLine[];
+  lines: Map<number, Array<{ col: number; index: number }>>;
+}
+
 interface LivePreviewEmbedInfo {
   level: number;
   /** Index in the note's metadata embed list, so keys match the outline. */
@@ -207,7 +214,8 @@ function directEmbedContent(embed: HTMLElement): HTMLElement | null {
  */
 export class EmbedHeadingProcessor {
   private readonly observers = new Map<HTMLElement, MutationObserver>();
-  private readonly pending = new Map<HTMLElement, () => void>();
+  private readonly pending = new Map<HTMLElement, { targets: Set<HTMLElement> | null }>();
+  private readonly sources = new WeakMap<HTMLElement, SourceIndex>();
   /**
    * Source path for roots that are not inside a workspace leaf. Better Export
    * PDF renders a detached print root, so `findMarkdownView()` cannot find its
@@ -221,7 +229,7 @@ export class EmbedHeadingProcessor {
     private readonly getSettings: () => HeadingShiftSettings,
   ) {}
 
-  schedule(root: HTMLElement, sourcePath?: string, immediate = false): void {
+  schedule(root: HTMLElement, sourcePath?: string, immediate = false, element?: HTMLElement): void {
     if (this.destroyed) {
       return;
     }
@@ -244,27 +252,68 @@ export class EmbedHeadingProcessor {
       return;
     }
 
-    if (this.pending.has(root)) {
+    const target = element && root.matches(CM_ROOT_SELECTOR)
+      ? this.outerEmbed(root, element) : null;
+    const batch = this.pending.get(root);
+    if (batch) {
+      if (!target) batch.targets = null;
+      else batch.targets?.add(target);
       return;
     }
 
-    // CodeMirror can mount widgets during an animation frame. Let the DOM
-    // update finish before reading posAtDOM without waiting another frame.
-    const run = (): void => {
-      if (this.pending.get(root) !== run) {
-        return;
-      }
+    // Wait for CodeMirror to finish mounting widgets before using posAtDOM.
+    const next = { targets: target ? new Set([target]) : null };
+    this.pending.set(root, next);
+    queueMicrotask(() => {
+      if (this.pending.get(root) !== next) return;
       this.pending.delete(root);
-      this.flush(root);
-    };
-    this.pending.set(root, run);
-    queueMicrotask(run);
+      this.flush(root, next.targets);
+    });
   }
 
-  private flush(root: HTMLElement): void {
+  private outerEmbed(root: HTMLElement, node: Node): HTMLElement | null {
+    if (!isElement(node) || !root.contains(node)) return null;
+    let outer: HTMLElement | null = null;
+    for (let el: HTMLElement | null = node; el && el !== root; el = el.parentElement) {
+      if (isMarkdownEmbed(el)) outer = el;
+    }
+    return outer;
+  }
+
+  // Structural changes outside a widget can affect sibling outline indices.
+  // Only additions consisting of new widgets can safely use the fast path.
+  private collectChanges(root: HTMLElement, records: MutationRecord[], targets: Set<HTMLElement>): boolean {
+    for (const record of records) {
+      if (!this.isRelevantMutation(record)) continue;
+      const owner = this.outerEmbed(root, record.target);
+      if (owner) {
+        targets.add(owner);
+        continue;
+      }
+      if (record.removedNodes.length || !record.addedNodes.length) return false;
+      for (const node of Array.from(record.addedNodes)) {
+        if (!isElement(node) || !root.contains(node)) return false;
+        if (isMarkdownEmbed(node)) targets.add(node);
+        else {
+          const embeds = node.querySelectorAll<HTMLElement>(EMBED_SELECTOR);
+          if (!embeds.length) return false;
+          for (const embed of Array.from(embeds)) {
+            targets.add(this.outerEmbed(root, embed) ?? embed);
+          }
+        }
+      }
+    }
+    return true;
+  }
+
+  private flush(root: HTMLElement, targets: Set<HTMLElement> | null = null): void {
     try {
-      this.refresh(root);
-      // The full synchronous walk covers queued changes and generates its
+      const queued = this.observers.get(root)?.takeRecords() ?? [];
+      if (!targets || !this.collectChanges(root, queued, targets) ||
+          !this.refreshTargets(root, targets)) {
+        this.refresh(root);
+      }
+      // The synchronous walk covers queued changes and generates its
       // own childList records when inserting or replacing headings.
       this.observers.get(root)?.takeRecords();
     } catch (error) {
@@ -286,6 +335,7 @@ export class EmbedHeadingProcessor {
       this.sourcePaths.set(root, sourcePath);
     }
 
+    this.sources.delete(root);
     const settings = this.getSettings();
     if (!settings.enabled) {
       this.restoreWithin(root);
@@ -1083,25 +1133,62 @@ export class EmbedHeadingProcessor {
     }
   }
 
-  /**
-   * In Live Preview the outer headings are CodeMirror lines, not `<h1>` tags,
-   * and CodeMirror virtualizes long notes. Read heading positions from the
-   * editor's current source instead, then map each rendered embed back to its
-   * source line. The returned index comes from the note's metadata cache, so it
-   * still matches the outline when earlier embeds are scrolled out of view.
-   */
+  // CodeMirror documents are immutable. Reuse the heading and outline index
+  // only for the same document and file between full workspace refreshes.
+  private refreshTargets(root: HTMLElement, targets: Set<HTMLElement>): boolean {
+    const source = this.sources.get(root);
+    if (!source || !root.isConnected || !root.matches(CM_ROOT_SELECTOR)) return false;
+    const settings = this.getSettings();
+    if (!settings.enabled || !settings.livePreview) return false;
+    const view = this.findMarkdownView(root);
+    if (!view || view.file?.path !== source.path) return false;
+    const cm = (view.editor as unknown as { cm?: CodeMirrorViewLike }).cm;
+    if (!cm || cm.state.doc !== source.doc) return false;
+
+    const updates = new Map<HTMLElement, LivePreviewEmbedInfo>();
+    for (const embed of targets) {
+      if (this.outerEmbed(root, embed) !== embed) return false;
+      const info = this.positionOf(embed, cm, source);
+      if (!info || info.index < 0) return false;
+      updates.set(embed, info);
+    }
+    for (const [embed, { level, index }] of updates) {
+      this.processEmbed(embed, level, level, {
+        isRoot: true, rootPath: source.path, sourcePath: source.path,
+        embedPath: [], headings: null, cursor: { value: 0 },
+      }, index);
+    }
+    return true;
+  }
+
+  private positionOf(embed: HTMLElement, cm: CodeMirrorViewLike, source: SourceIndex): LivePreviewEmbedInfo | null {
+    try {
+      const offset = cm.posAtDOM(embed);
+      const { number, from } = source.doc.lineAt(offset);
+      const line = number - 1;
+      const col = typeof from === "number" ? offset - from : null;
+      let index = -1;
+      let best = Infinity;
+      for (const candidate of source.lines.get(line) ?? []) {
+        const distance = col === null ? 0 : Math.abs(candidate.col - col);
+        if (distance < best) {
+          index = candidate.index;
+          best = distance;
+        }
+      }
+      return { level: nearestPrecedingHeadingLevel(source.headings, line), index };
+    } catch {
+      // A recycled widget may not have a DOM position yet.
+      return null;
+    }
+  }
+
   private getLivePreviewEmbedInfo(root: HTMLElement): Map<HTMLElement, LivePreviewEmbedInfo> {
     const info = new Map<HTMLElement, LivePreviewEmbedInfo>();
     const view = this.findMarkdownView(root);
-    if (!view) {
-      return info;
-    }
-
-    const editorView = (view.editor as unknown as { cm?: CodeMirrorViewLike }).cm;
-    if (!editorView) {
-      return info;
-    }
-
+    if (!view) return info;
+    const cm = (view.editor as unknown as { cm?: CodeMirrorViewLike }).cm;
+    if (!cm) return info;
     let headings: HeadingAtLine[];
     try {
       headings = parseHeadingLines(view.editor.getValue().split(/\r?\n/));
@@ -1109,90 +1196,35 @@ export class EmbedHeadingProcessor {
       return info;
     }
 
-    let rootEmbeds: Array<{ line: number; col: number }> = [];
-    const rootFile = view.file;
-    if (rootFile && this.app.metadataCache) {
+    const file = view.file;
+    const source: SourceIndex = {
+      doc: cm.state.doc, path: file?.path ?? "", headings, lines: new Map(),
+    };
+    if (file && this.app.metadataCache) {
       try {
-        const fileData = getFileData(this.app, rootFile);
-        if (fileData) {
-          const noteEmbeds: EmbedCache[] = [];
-
-          for (const embed of fileData.embeds) {
-            try {
-              // Media embeds do not render as `.markdown-embed`, so they must
-              // not occupy an index in the outline's embed path.
-              if (!resolveEmbedData(this.app, embed.link, rootFile.path)) {
-                continue;
-              }
-            } catch {
-              continue;
-            }
-
-            noteEmbeds.push(embed);
-          }
-
-          rootEmbeds = noteEmbeds
-            .sort(
-              (left, right) =>
-                left.position.start.line - right.position.start.line ||
-                left.position.start.col - right.position.start.col,
-            )
-            .map((embed) => ({
-              line: embed.position.start.line,
-              col: embed.position.start.col,
-            }));
+        const data = getFileData(this.app, file);
+        if (data) {
+          this.getNoteEmbeds(file.path, data.embeds).forEach((embed, index) => {
+            const { line, col } = embed.position.start;
+            const entries = source.lines.get(line) ?? [];
+            entries.push({ col, index });
+            source.lines.set(line, entries);
+          });
+          this.sources.set(root, source);
         }
       } catch {
-        rootEmbeds = [];
+        source.lines.clear();
       }
     }
 
     let fallbackIndex = -1;
-
     for (const embed of Array.from(root.querySelectorAll<HTMLElement>(EMBED_SELECTOR))) {
-      if (embed.closest(EMBED_CONTENT_SELECTOR)) {
-        continue;
-      }
-
-      try {
-        const offset = editorView.posAtDOM(embed);
-        const lineInfo = editorView.state.doc.lineAt(offset);
-        const line = lineInfo.number - 1;
-        const col =
-          typeof lineInfo.from === "number" ? offset - lineInfo.from : null;
-
-        let index = -1;
-        let bestDistance = Number.POSITIVE_INFINITY;
-
-        for (let candidateIndex = 0; candidateIndex < rootEmbeds.length; candidateIndex++) {
-          const candidate = rootEmbeds[candidateIndex];
-          if (candidate.line !== line) {
-            continue;
-          }
-
-          const distance =
-            col === null ? 0 : Math.abs(candidate.col - col);
-          if (distance < bestDistance) {
-            bestDistance = distance;
-            index = candidateIndex;
-          }
-        }
-
-        if (index === -1) {
-          index = fallbackIndex;
-          fallbackIndex -= 1;
-        }
-
-        info.set(embed, {
-          level: nearestPrecedingHeadingLevel(headings, line),
-          index,
-        });
-      } catch {
-        // A widget may not have a DOM position while it is being recycled.
-        // The caller falls back to the nearest visible heading line.
-      }
+      if (embed.closest(EMBED_CONTENT_SELECTOR)) continue;
+      const position = this.positionOf(embed, cm, source);
+      if (!position) continue;
+      if (position.index < 0) position.index = fallbackIndex--;
+      info.set(embed, position);
     }
-
     return info;
   }
 
@@ -1325,6 +1357,16 @@ export class EmbedHeadingProcessor {
         return;
       }
 
+      const batch = this.pending.get(root);
+      if (batch?.targets === null) return;
+      if (root.matches(CM_ROOT_SELECTOR) && this.sources.has(root)) {
+        const targets = batch?.targets ?? new Set<HTMLElement>();
+        if (this.collectChanges(root, records, targets)) {
+          // MutationObserver already runs after the synchronous DOM update.
+          if (!batch && targets.size) this.flush(root, targets);
+          return;
+        }
+      }
       if (records.some((record) => this.isRelevantMutation(record))) {
         this.schedule(root);
       }
@@ -1387,6 +1429,7 @@ export class EmbedHeadingProcessor {
 
     this.pending.delete(root);
     this.sourcePaths.delete(root);
+    this.sources.delete(root);
   }
 
   private pruneDisconnectedRoots(): void {

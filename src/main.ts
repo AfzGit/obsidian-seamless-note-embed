@@ -107,6 +107,7 @@ export default class SeamlessNoteEmbedPlugin extends Plugin {
           root,
           element === root ? sourcePath : undefined,
           printRoot !== null,
+          element,
         );
       }
     };

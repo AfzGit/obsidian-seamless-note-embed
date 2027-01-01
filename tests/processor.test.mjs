@@ -1677,3 +1677,72 @@ test("immediate processing and destroy cancel pending microtasks", async (t) => 
   await Promise.resolve();
   assert.equal(refresh.mock.callCount(), 1);
 });
+
+async function mountLiveEmbeds(t) {
+  setDocument(`
+    <div class="cm-content">
+      <div class="markdown-embed" src="apple.md"><div class="markdown-embed-content"></div></div>
+      <div class="markdown-embed" src="orange.md"><div class="markdown-embed-content"></div></div>
+    </div>
+  `);
+  const root = document.querySelector(".cm-content");
+  const [apple, orange] = root.children;
+  const app = makeCachedApp(root, {
+    embeds: [cacheEmbed("apple.md", 1), cacheEmbed("orange.md", 2)],
+  }, {
+    "apple.md": {},
+    "orange.md": { embeds: [cacheEmbed("pear.md", 0)] },
+    "pear.md": { headings: [cacheHeading("Detail", 1, 0)] },
+  });
+  const editor = {
+    getValue: t.mock.fn(() => "# Fruits\n![[apple.md]]\n![[orange.md]]"),
+    cm: {
+      posAtDOM: (node) => node === apple ? 100 : 200,
+      state: { doc: { lineAt: (offset) => ({ number: offset / 100 + 1, from: offset }) } },
+    },
+  };
+  app.workspace.iterateAllLeaves(({ view }) => { view.editor = editor; });
+  const processor = makeProcessor(app, { ...settings, filenameAsHeading: true });
+  t.after(() => processor.destroy());
+  processor.schedule(root);
+  await Promise.resolve();
+  return { root, apple, orange, editor, processor };
+}
+
+test("late nested Live Preview content only revisits its outer embed and keeps outline keys", async (t) => {
+  const { root, orange, editor, processor } = await mountLiveEmbeds(t);
+  const visits = t.mock.method(processor, "processEmbed");
+  orange.firstElementChild.insertAdjacentHTML("beforeend", `
+    <div class="markdown-embed" src="pear.md">
+      <div class="markdown-embed-content"><h1>Detail</h1></div>
+    </div>
+  `);
+  const pear = orange.querySelector(".markdown-embed");
+  processor.schedule(root, undefined, false, pear);
+  processor.schedule(root, undefined, false, orange);
+  await new Promise((resolve) => setImmediate(resolve));
+  const visited = visits.mock.calls.map((call) => call.arguments[0]);
+  assert.equal(visited.length, 2);
+  assert.ok(visited.includes(orange));
+  assert.ok(visited.includes(pear));
+  assert.equal(editor.getValue.mock.callCount(), 1);
+  assert.deepEqual(JSON.parse(pear.querySelector("h4").getAttribute("data-aeih-outline-key")),
+    ["fruits.md", [1, 0], "pear.md", 0]);
+  const incremental = root.innerHTML;
+  processor.refresh(root);
+  assert.equal(root.innerHTML, incremental);
+});
+
+test("a new CodeMirror document invalidates cached levels for all sibling embeds", async (t) => {
+  const { root, orange, editor } = await mountLiveEmbeds(t);
+  editor.getValue.mock.mockImplementation(() => "## Fruits\n![[apple.md]]\n![[orange.md]]");
+  editor.cm.state.doc = { ...editor.cm.state.doc };
+  orange.firstElementChild.insertAdjacentHTML("beforeend", "<h1>Detail</h1>");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(editor.getValue.mock.callCount(), 2);
+  assert.deepEqual(headingLevels(root), [
+    { level: 3, text: "apple" },
+    { level: 3, text: "orange" },
+    { level: 4, text: "Detail" },
+  ]);
+});
