@@ -91,11 +91,7 @@ export default class SeamlessNoteEmbedPlugin extends Plugin {
       this.thirdPartyOutlines.start();
     }
 
-    this.registerMarkdownPostProcessor((element, context) => {
-      if (!this.headingShiftingEnabled) {
-        return;
-      }
-
+    const scheduleRenderedElement = (element: HTMLElement, sourcePath: string): void => {
       // Print roots (Better Export PDF, Obsidian's print window) are read
       // synchronously by the exporter, so they must be processed immediately.
       // For elements inside an embed, findRenderRoot() returns null to keep
@@ -109,10 +105,31 @@ export default class SeamlessNoteEmbedPlugin extends Plugin {
         // remains authoritative.
         this.processor.schedule(
           root,
-          element === root ? context.sourcePath : undefined,
+          element === root ? sourcePath : undefined,
           printRoot !== null,
+          element,
         );
       }
+    };
+
+    this.registerMarkdownPostProcessor((element, context) => {
+      if (!this.headingShiftingEnabled) {
+        return;
+      }
+
+      const { sourcePath } = context;
+      if (element.isConnected) {
+        scheduleRenderedElement(element, sourcePath);
+        return;
+      }
+
+      // A section built off-DOM may acquire its outer editor in this update.
+      // Resolve the root after attachment to retain the parent note's context.
+      queueMicrotask(() => {
+        if (element.isConnected && this.headingShiftingEnabled) {
+          scheduleRenderedElement(element, sourcePath);
+        }
+      });
     });
 
     this.registerEvent(

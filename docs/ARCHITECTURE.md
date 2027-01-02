@@ -86,7 +86,7 @@ When it finds an `<h1>`–`<h6>`:
 
 Better Export PDF renders the note into a detached `.markdown-preview-view` (inside `.print`) and calls `MarkdownRenderer.postProcess` with the note's `sourcePath`. That root is not inside a workspace leaf, so `findMarkdownView()` cannot find its file. The markdown post-processor passes `context.sourcePath` to `schedule()`/`refresh()`, and `findFileByPath()` resolves it through the vault. This lets embeds resolve and filename headings render in the export DOM.
 
-Print roots must be processed **synchronously**. Exporters add heading anchors and build bookmarks immediately after `postProcess` resolves, before the next animation frame, so `findPrintRoot()` detects `.print` roots outside workspace leaves and `schedule(..., immediate)` runs `refresh()` inline. Normal views keep the coalesced `requestAnimationFrame` path. `findPrintRoot()` also recovers the print root for elements inside an embed, where `findRenderRoot()` intentionally returns null to keep the parent note as the coordinate system.
+Print roots must be processed **synchronously**. Exporters add heading anchors and build bookmarks immediately after `postProcess` resolves, before the next animation frame, so `findPrintRoot()` detects `.print` roots outside workspace leaves and `schedule(..., immediate)` runs `refresh()` inline. Normal views coalesce refreshes in a microtask per root. `findPrintRoot()` also recovers the print root for elements inside an embed, where `findRenderRoot()` intentionally returns null to keep the parent note as the coordinate system.
 
 Better Export PDF also inserts `<h1 class="__title__">` before the note when **Include file name as title** is on, and leaves it in the DOM with `display: none` when it is off. `processScope()` skips that element when tracking `currentLevel`, because it is a document title, not a note heading. Otherwise every embed in the PDF would be shifted one level too deep and would nest under the title bookmark.
 
@@ -121,7 +121,11 @@ The synthetic heading uses the reserved outline target line `FILENAME_HEADING_TA
 
 ### Mutation handling
 
-Each active root gets a `MutationObserver` watching `childList` and `subtree`. Relevant mutations schedule a `requestAnimationFrame` refresh. This makes embeds that render late (or re-render after scrolling) eventually get the correct shift without walking every note on every mutation.
+In Live Preview, the Markdown post-processor and observer group changes by outer embed. A full pass indexes the parent headings and embed positions by source line. Subsequent renders can reuse this index while the file path and immutable CodeMirror document stay the same. A change inside a nested note refreshes its outer embed so heading levels and outline keys remain consistent.
+
+When the observer receives a targeted update with no pending batch, it processes it directly. A changed document, a missing position, a removal outside an embed or a workspace refresh triggers a full pass. Reading View and print roots always use full passes.
+
+Each active root observes subtree child changes and embed `src` changes. A microtask batches updates after CodeMirror finishes the current DOM changes, including widgets mounted during an animation frame. The processor drains pending observer records after a successful synchronous walk so its own heading replacements do not trigger another pass. As preview containers appear, provisional filename headings are removed from the ancestors of the final body within the same embed.
 
 `restoreWithin()` restores tracked headings and removes shift/outline attributes. `restoreAll()` runs on disable, unload, and manual refresh.
 
